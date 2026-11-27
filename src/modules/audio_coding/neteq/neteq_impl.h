@@ -13,6 +13,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <map>
 #include <memory>
 #include <optional>
@@ -90,6 +91,7 @@ class NetEqImpl : public NetEq {
     kDecodedTooMuch,
     kRedundancySplitError,
     kPacketBufferCorruption,
+    kDecoderPending,
   };
 
   struct Dependencies {
@@ -385,6 +387,21 @@ class NetEqImpl : public NetEq {
     Timestamp arrival_time;
   };
   std::optional<NewestPrimaryPacket> newest_primary_;
+  struct StartupPacket {
+    RTPHeader header;
+    Buffer payload;
+    RtpPacketInfo packet_info;
+  };
+  struct PendingPlayout;
+  int InsertPacketInternal(const RTPHeader& rtp_header,
+                           std::span<const uint8_t> payload,
+                           const RtpPacketInfo& packet_info);
+  bool DecoderStarting(uint8_t payload_type);
+  void DiscardStartupPackets(int payload_type);
+  std::unique_ptr<PendingPlayout> pending_playout_;
+  bool started_playout_ = false;
+  std::deque<StartupPacket> startup_packets_;
+  size_t startup_bytes_ = 0;
 };
 
 }  // namespace webrtc

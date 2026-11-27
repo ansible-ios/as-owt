@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <cstring>
 #include <list>
+#include <deque>
 #include <map>
 #include <memory>
 #include <optional>
@@ -21,6 +22,7 @@
 #include <utility>
 #include <vector>
 
+#include "absl/container/inlined_vector.h"
 #include "absl/strings/str_cat.h"
 #include "api/audio/audio_frame.h"
 #include "api/audio/audio_view.h"
@@ -60,10 +62,23 @@
 #include "rtc_base/logging.h"
 #include "rtc_base/numerics/safe_conversions.h"
 #include "rtc_base/sanitizer.h"
+#include "rtc_base/time_utils.h"
 #include "rtc_base/trace_event.h"
 #include "system_wrappers/include/clock.h"
 
 namespace webrtc {
+
+struct NetEqImpl::PendingPlayout {
+  PacketList packets;
+  std::optional<uint8_t> payload_type;
+  DtmfEvent dtmf;
+  Operation operation;
+  bool play_dtmf;
+  size_t packet_count;
+  int decoded_length;
+  AudioDecoder::SpeechType speech;
+};
+
 namespace {
 
 AudioFrame::SpeechType ToSpeechType(NetEqImpl::OutputType type) {
@@ -190,8 +205,60 @@ int NetEqImpl::InsertPacket(const RTPHeader& rtp_header,
     RTC_LOG_F(LS_ERROR) << "payload is empty";
     return kFail;
   }
-  stats_->ReceivedPacket();
+  int status = kDecoderPending;
+  if (!pending_playout_ && startup_packets_.empty() &&
+      !(first_packet_ && DecoderStarting(rtp_header.payloadType))) {
+    status = InsertPacketInternal(rtp_header, payload, packet_info);
+  }
+  if (status == kDecoderPending) {
+    if (payload.size() > 65536 || startup_packets_.size() >= 200 ||
+        startup_bytes_ + payload.size() > 1048576) {
+      return kFail;
+    }
+    startup_packets_.push_back(
+        {rtp_header, Buffer(payload.data(), payload.size()), packet_info});
+    startup_bytes_ += payload.size();
+    return kOK;
+  }
+  return status == kOK ? kOK : kFail;
+}
 
+bool NetEqImpl::DecoderStarting(uint8_t payload_type) {
+  const auto* info = decoder_database_->GetDecoderInfo(payload_type);
+  if (!info || info->IsComfortNoise() || info->IsDtmf() ||
+      decoder_database_->IsRed(payload_type)) {
+    return false;
+  }
+  auto* decoder = info->GetDecoder();
+  return decoder &&
+         decoder->ErrorCode() == AudioDecoder::kTemporarilyUnavailable;
+}
+
+void NetEqImpl::DiscardStartupPackets(int payload_type) {
+  if (pending_playout_ &&
+      (payload_type < 0 || pending_playout_->payload_type == payload_type ||
+       std::any_of(pending_playout_->packets.begin(),
+                   pending_playout_->packets.end(),
+                   [payload_type](const Packet& packet) {
+                     return packet.payload_type == payload_type;
+                   }))) {
+    pending_playout_.reset();
+    last_decoded_packet_infos_.clear();
+    reset_decoder_ = true;
+  }
+  for (auto it = startup_packets_.begin(); it != startup_packets_.end();) {
+    if (payload_type < 0 || it->header.payloadType == payload_type) {
+      startup_bytes_ -= it->payload.size();
+      it = startup_packets_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+}
+
+int NetEqImpl::InsertPacketInternal(const RTPHeader& rtp_header,
+                                    std::span<const uint8_t> payload,
+                                    const RtpPacketInfo& packet_info) {
   PacketList packet_list;
   // Insert packet in a packet list.
   packet_list.push_back([&rtp_header, &payload] {
@@ -222,24 +289,6 @@ int NetEqImpl::InsertPacket(const RTPHeader& rtp_header,
   // before we need these values.
   uint32_t main_timestamp = packet_list.front().timestamp;
 
-  // Reinitialize NetEq if it's needed (changed SSRC or first call).
-  if (update_sample_rate_and_channels) {
-    // Note: `first_packet_` will be cleared further down in this method, once
-    // the packet has been successfully inserted into the packet buffer.
-
-    // Flush the packet buffer and DTMF buffer.
-    packet_buffer_->Flush();
-    dtmf_buffer_->Flush();
-    // TGCALLS PATCH: Opus DRED. A new stream has no gap before it.
-    newest_primary_.reset();
-
-    // Update audio buffer timestamp.
-    sync_buffer_->IncreaseEndTimestamp(main_timestamp - timestamp_);
-
-    // Update codecs.
-    timestamp_ = main_timestamp;
-  }
-
   // Check for RED payload type, and separate payloads into several packets.
   if (decoder_database_->IsRed(rtp_header.payloadType)) {
     if (!red_payload_splitter_->SplitRed(&packet_list)) {
@@ -261,19 +310,137 @@ int NetEqImpl::InsertPacket(const RTPHeader& rtp_header,
 
   RTC_DCHECK(!packet_list.empty());
 
-  // Update main_timestamp, if new packets appear in the list
-  // after RED splitting.
   if (decoder_database_->IsRed(rtp_header.payloadType)) {
     timestamp_scaler_->ToInternal(&packet_list);
-    main_timestamp = packet_list.front().timestamp;
   }
+
+  std::optional<NewestPrimaryPacket> newest =
+      update_sample_rate_and_channels ? std::nullopt : newest_primary_;
+  absl::InlinedVector<std::vector<AudioDecoder::ParseResult>, 1> prepared;
+  for (Packet& packet : packet_list) {
+    const DecoderDatabase::DecoderInfo* info =
+        decoder_database_->GetDecoderInfo(packet.payload_type);
+    if (!info) {
+      RTC_LOG(LS_WARNING) << "SplitAudio unknown payload type";
+      return kFail;
+    }
+    if (info->IsComfortNoise() || info->IsDtmf()) {
+      continue;
+    }
+    {
+      const uint16_t sequence_number = packet.sequence_number;
+      const uint8_t payload_type = packet.payload_type;
+      // TGCALLS PATCH: Opus DRED. Packets missing by sequence number between
+      // the newest packet and this one lost audio from the newest packet's end
+      // (not from what NetEq has played: a stretch it already concealed is
+      // still rebuilt, and played late). A timestamp jump with contiguous
+      // sequence numbers (a muted sender) loses nothing.
+      AudioDecoder* decoder = info->GetDecoder();
+      const int duration =
+          decoder->PacketDuration(packet.payload.data(), packet.payload.size());
+      const uint32_t packet_duration =
+          duration > 0 ? static_cast<uint32_t>(duration) : 0;
+      const Timestamp now = env_.clock().CurrentTime();
+      uint32_t missing_samples = 0;
+      const bool same_stream =
+          newest && newest->payload_type == payload_type;
+      const bool newer_sequence =
+          same_stream && IsNewerSequenceNumber(
+                             sequence_number, newest->sequence_number);
+      // Numbers that read as older with a newer timestamp: the sender
+      // restarted its sequence numbers. Follow them (no gap is measured).
+      const bool restarted =
+          same_stream && !newer_sequence &&
+          sequence_number != newest->sequence_number &&
+          IsNewerTimestamp(packet.timestamp, newest->timestamp);
+      if (newer_sequence) {
+        const uint16_t lost = static_cast<uint16_t>(
+            sequence_number - newest->sequence_number - 1);
+        const uint32_t known_end =
+            newest->timestamp + newest->duration;
+        if (lost > 0 && IsNewerTimestamp(packet.timestamp, known_end)) {
+          missing_samples =
+              std::min<uint32_t>(packet.timestamp - known_end,
+                                 static_cast<uint32_t>(lost) * packet_duration);
+        }
+        // A loss followed by a stall (this packet arriving over 1 s later
+        // than the timestamps say it was sent after the newest one): the lost
+        // tail would play stale, after the stall. Not rebuilt. A mute is no
+        // stall: the pause is in the timestamps too.
+        const int sample_rate_hz = decoder->SampleRateHz();
+        if (missing_samples > 0 && sample_rate_hz > 0) {
+          const TimeDelta sent_apart = TimeDelta::Millis(
+              int64_t{packet.timestamp - newest->timestamp} * 1000 /
+              sample_rate_hz);
+          if (now - newest->arrival_time >
+              sent_apart + TimeDelta::Seconds(1)) {
+            missing_samples = 0;
+          }
+        }
+        // A full packet buffer is flushed whole, the primary with it: the
+        // rebuilt 10 ms pieces take at most half of the room left.
+        if (missing_samples > 0 && sample_rate_hz > 0) {
+          const size_t capacity = packet_buffer_->MaxNumberOfPackets();
+          const size_t used = packet_buffer_->NumPacketsInBuffer() + 2;
+          const size_t pieces = capacity > used ? (capacity - used) / 2 : 0;
+          missing_samples = std::min<uint32_t>(
+              missing_samples,
+              static_cast<uint32_t>(pieces) *
+                  static_cast<uint32_t>(sample_rate_hz / 100));
+        }
+      }
+      if (!same_stream || newer_sequence || restarted) {
+        newest = NewestPrimaryPacket{
+            .sequence_number = sequence_number,
+            .timestamp = packet.timestamp,
+            .duration = packet_duration,
+            .payload_type = payload_type,
+            .arrival_time = now};
+      }
+
+      std::vector<AudioDecoder::ParseResult> results =
+          missing_samples > 0
+              ? decoder->ParsePayloadWithGap(std::move(packet.payload),
+                                             packet.timestamp, missing_samples)
+              : decoder->ParsePayload(std::move(packet.payload),
+                                      packet.timestamp);
+      if (results.empty()) {
+        const int error = decoder->ErrorCode();
+        if (error == AudioDecoder::kPayloadPending ||
+            error == AudioDecoder::kTemporarilyUnavailable) {
+          return kDecoderPending;
+        }
+      }
+      prepared.push_back(std::move(results));
+    }
+  }
+  stats_->ReceivedPacket();
+
+  // Reinitialize NetEq if it's needed (changed SSRC or first call).
+  if (update_sample_rate_and_channels) {
+    // Note: `first_packet_` will be cleared further down in this method, once
+    // the packet has been successfully inserted into the packet buffer.
+
+    // Flush the packet buffer and DTMF buffer.
+    packet_buffer_->Flush();
+    dtmf_buffer_->Flush();
+    // TGCALLS PATCH: Opus DRED. A new stream has no gap before it.
+    newest_primary_.reset();
+
+    // Update audio buffer timestamp.
+    sync_buffer_->IncreaseEndTimestamp(main_timestamp - timestamp_);
+
+    // Update codecs.
+    timestamp_ = main_timestamp;
+  }
+
+  newest_primary_ = newest;
 
   // Process DTMF payloads. Cycle through the list of packets, and pick out any
   // DTMF payloads found.
   PacketList::iterator it = packet_list.begin();
   while (it != packet_list.end()) {
     const Packet& current_packet = (*it);
-    RTC_DCHECK(!current_packet.payload.empty());
     if (decoder_database_->IsDtmf(current_packet.payload_type)) {
       DtmfEvent event;
       int ret = DtmfBuffer::ParseEvent(current_packet.timestamp,
@@ -292,6 +459,7 @@ int NetEqImpl::InsertPacket(const RTPHeader& rtp_header,
   }
 
   PacketList parsed_packet_list;
+  size_t prepared_index = 0;
   while (!packet_list.empty()) {
     Packet& packet = packet_list.front();
     const DecoderDatabase::DecoderInfo* info =
@@ -324,80 +492,8 @@ int NetEqImpl::InsertPacket(const RTPHeader& rtp_header,
         return new_packet;
       };
 
-      // TGCALLS PATCH: Opus DRED. Packets missing by sequence number between
-      // the newest packet and this one lost audio from the newest packet's end
-      // (not from what NetEq has played: a stretch it already concealed is
-      // still rebuilt, and played late). A timestamp jump with contiguous
-      // sequence numbers (a muted sender) loses nothing.
-      AudioDecoder* decoder = info->GetDecoder();
-      const int duration =
-          decoder->PacketDuration(packet.payload.data(), packet.payload.size());
-      const uint32_t packet_duration =
-          duration > 0 ? static_cast<uint32_t>(duration) : 0;
-      const Timestamp now = env_.clock().CurrentTime();
-      uint32_t missing_samples = 0;
-      const bool same_stream =
-          newest_primary_ && newest_primary_->payload_type == payload_type;
-      const bool newer_sequence =
-          same_stream && IsNewerSequenceNumber(
-                             sequence_number, newest_primary_->sequence_number);
-      // Numbers that read as older with a newer timestamp: the sender
-      // restarted its sequence numbers. Follow them (no gap is measured).
-      const bool restarted =
-          same_stream && !newer_sequence &&
-          sequence_number != newest_primary_->sequence_number &&
-          IsNewerTimestamp(packet.timestamp, newest_primary_->timestamp);
-      if (newer_sequence) {
-        const uint16_t lost = static_cast<uint16_t>(
-            sequence_number - newest_primary_->sequence_number - 1);
-        const uint32_t known_end =
-            newest_primary_->timestamp + newest_primary_->duration;
-        if (lost > 0 && IsNewerTimestamp(packet.timestamp, known_end)) {
-          missing_samples =
-              std::min<uint32_t>(packet.timestamp - known_end,
-                                 static_cast<uint32_t>(lost) * packet_duration);
-        }
-        // A loss followed by a stall (this packet arriving over 1 s later
-        // than the timestamps say it was sent after the newest one): the lost
-        // tail would play stale, after the stall. Not rebuilt. A mute is no
-        // stall: the pause is in the timestamps too.
-        const int sample_rate_hz = decoder->SampleRateHz();
-        if (missing_samples > 0 && sample_rate_hz > 0) {
-          const TimeDelta sent_apart = TimeDelta::Millis(
-              int64_t{packet.timestamp - newest_primary_->timestamp} * 1000 /
-              sample_rate_hz);
-          if (now - newest_primary_->arrival_time >
-              sent_apart + TimeDelta::Seconds(1)) {
-            missing_samples = 0;
-          }
-        }
-        // A full packet buffer is flushed whole, the primary with it: the
-        // rebuilt 10 ms pieces take at most half of the room left.
-        if (missing_samples > 0 && sample_rate_hz > 0) {
-          const size_t capacity = packet_buffer_->MaxNumberOfPackets();
-          const size_t used = packet_buffer_->NumPacketsInBuffer() + 2;
-          const size_t pieces = capacity > used ? (capacity - used) / 2 : 0;
-          missing_samples = std::min<uint32_t>(
-              missing_samples,
-              static_cast<uint32_t>(pieces) *
-                  static_cast<uint32_t>(sample_rate_hz / 100));
-        }
-      }
-      if (!same_stream || newer_sequence || restarted) {
-        newest_primary_ = NewestPrimaryPacket{
-            .sequence_number = sequence_number,
-            .timestamp = packet.timestamp,
-            .duration = packet_duration,
-            .payload_type = payload_type,
-            .arrival_time = now};
-      }
-
       std::vector<AudioDecoder::ParseResult> results =
-          missing_samples > 0
-              ? decoder->ParsePayloadWithGap(std::move(packet.payload),
-                                             packet.timestamp, missing_samples)
-              : decoder->ParsePayload(std::move(packet.payload),
-                                      packet.timestamp);
+          std::move(prepared[prepared_index++]);
       if (results.empty()) {
         packet_list.pop_front();
       } else {
@@ -555,6 +651,7 @@ void NetEqImpl::SetCodecs(const std::map<int, SdpAudioFormat>& codecs) {
       decoder_database_->SetCodecs(codecs);
   for (const int pt : changed_payload_types) {
     packet_buffer_->DiscardPacketsWithPayloadType(pt);
+    DiscardStartupPackets(pt);
   }
 }
 
@@ -575,12 +672,14 @@ int NetEqImpl::RemovePayloadType(uint8_t rtp_payload_type) {
   int ret = decoder_database_->Remove(rtp_payload_type);
   if (ret == DecoderDatabase::kOK || ret == DecoderDatabase::kDecoderNotFound) {
     packet_buffer_->DiscardPacketsWithPayloadType(rtp_payload_type);
+    DiscardStartupPackets(rtp_payload_type);
     return kOK;
   }
   return kFail;
 }
 
 void NetEqImpl::RemoveAllPayloadTypes() {
+  DiscardStartupPackets(-1);
   decoder_database_->RemoveAll();
 }
 
@@ -702,6 +801,8 @@ std::optional<NetEq::DecoderFormat> NetEqImpl::GetCurrentDecoderFormat() const {
 
 void NetEqImpl::FlushBuffers() {
   RTC_LOG(LS_VERBOSE) << "FlushBuffers";
+  DiscardStartupPackets(-1);
+  started_playout_ = false;
   packet_buffer_->Flush();
   RTC_DCHECK(sync_buffer_.get());
   RTC_DCHECK(expand_.get());
@@ -754,12 +855,43 @@ bool NetEqImpl::MaybeChangePayloadType(uint8_t payload_type) {
 
 int NetEqImpl::GetAudioInternal(AudioFrame* audio_frame,
                                 std::optional<Operation> action_override) {
+  if (!pending_playout_ && !startup_packets_.empty()) {
+    const int64_t deadline = TimeMicros() + 1000;
+    do {
+      const auto& packet = startup_packets_.front();
+      const int status =
+          DecoderStarting(packet.header.payloadType)
+              ? kDecoderPending
+              : InsertPacketInternal(packet.header, packet.payload,
+                                     packet.packet_info);
+      if (status == kDecoderPending) {
+        break;
+      }
+      startup_bytes_ -= packet.payload.size();
+      startup_packets_.pop_front();
+      if (status != kOK) {
+        return kOtherError;
+      }
+    } while (!startup_packets_.empty() && TimeMicros() < deadline);
+    if (first_packet_ && !startup_packets_.empty()) {
+      auto* decoder = decoder_database_->GetDecoder(
+          startup_packets_.front().header.payloadType);
+      audio_frame->Reset();
+      audio_frame->sample_rate_hz_ = decoder ? decoder->SampleRateHz() : fs_hz_;
+      audio_frame->samples_per_channel_ = audio_frame->sample_rate_hz_ / 100;
+      audio_frame->num_channels_ =
+          decoder ? decoder->Channels() : sync_buffer_->Channels();
+      return 0;
+    }
+  }
   PacketList packet_list;
   DtmfEvent dtmf_event;
   Operation operation;
   bool play_dtmf;
-  last_decoded_packet_infos_.clear();
-  tick_timer_->Increment();
+  if (!pending_playout_) {
+    last_decoded_packet_infos_.clear();
+    tick_timer_->Increment();
+  }
 
   // Sanity check - should already be taken care of when setting
   // output_size_samples_.
@@ -767,7 +899,8 @@ int NetEqImpl::GetAudioInternal(AudioFrame* audio_frame,
                 AudioFrame::kMaxDataSizeSamples);
 
   // Check for muted state.
-  if (enable_muted_state_ && expand_->Muted() && packet_buffer_->Empty()) {
+  if (!pending_playout_ && enable_muted_state_ && expand_->Muted() &&
+      packet_buffer_->Empty()) {
     RTC_DCHECK_EQ(last_mode_, Mode::kExpand);
     audio_frame->Reset();
     RTC_DCHECK(audio_frame->muted());  // Reset() should mute the frame.
@@ -784,8 +917,10 @@ int NetEqImpl::GetAudioInternal(AudioFrame* audio_frame,
     controller_->NotifyMutedState();
     return 0;
   }
-  int return_value = GetDecision(&operation, &packet_list, &dtmf_event,
-                                 &play_dtmf, action_override);
+  int return_value =
+      pending_playout_ ? 0
+                       : GetDecision(&operation, &packet_list, &dtmf_event,
+                                     &play_dtmf, action_override);
   if (return_value != 0) {
     last_mode_ = Mode::kError;
     return return_value;
@@ -793,10 +928,49 @@ int NetEqImpl::GetAudioInternal(AudioFrame* audio_frame,
 
   AudioDecoder::SpeechType speech_type;
   int length = 0;
-  const size_t start_num_packets = packet_list.size();
+  size_t start_num_packets = packet_list.size();
+  if (pending_playout_) {
+    packet_list.swap(pending_playout_->packets);
+    dtmf_event = pending_playout_->dtmf;
+    operation = pending_playout_->operation;
+    play_dtmf = pending_playout_->play_dtmf;
+    start_num_packets = pending_playout_->packet_count;
+    length = pending_playout_->decoded_length;
+    speech_type = pending_playout_->speech;
+  }
   int decode_return_value =
       Decode(&packet_list, &operation, &length, &speech_type);
+  const bool missed_decode =
+      decode_return_value == kDecoderPending && started_playout_;
+  if (missed_decode) {
+    packet_list.clear();
+    last_decoded_packet_infos_.clear();
+    length = 0;
+    operation = Operation::kExpand;
+    speech_type = AudioDecoder::kSpeech;
+    decode_return_value = 0;
+  }
+  if (decode_return_value == kDecoderPending) {
+    if (!pending_playout_) {
+      pending_playout_ = std::make_unique<PendingPlayout>();
+    }
+    pending_playout_->packets.swap(packet_list);
+    pending_playout_->payload_type = current_rtp_payload_type_;
+    pending_playout_->dtmf = dtmf_event;
+    pending_playout_->operation = operation;
+    pending_playout_->play_dtmf = play_dtmf;
+    pending_playout_->packet_count = start_num_packets;
+    pending_playout_->decoded_length = length;
+    pending_playout_->speech = speech_type;
+    audio_frame->Reset();
+    audio_frame->sample_rate_hz_ = fs_hz_;
+    audio_frame->samples_per_channel_ = output_size_samples_;
+    audio_frame->num_channels_ = sync_buffer_->Channels();
+    return 0;
+  }
+  pending_playout_.reset();
   if (length > 0) {
+    started_playout_ = true;
     last_decoded_type_ = speech_type;
   }
 
@@ -829,7 +1003,7 @@ int NetEqImpl::GetAudioInternal(AudioFrame* audio_frame,
     }
     case Operation::kExpand: {
       RTC_DCHECK_EQ(return_value, 0);
-      if (!current_rtp_payload_type_ || !DoCodecPlc()) {
+      if (missed_decode || !current_rtp_payload_type_ || !DoCodecPlc()) {
         return_value = DoExpand(play_dtmf);
       }
       RTC_DCHECK_GE(sync_buffer_->FutureLength() - expand_->overlap_length(),
@@ -1277,13 +1451,15 @@ int NetEqImpl::Decode(PacketList* packet_list,
                       Operation* operation,
                       int* decoded_length,
                       AudioDecoder::SpeechType* speech_type) {
-  *speech_type = AudioDecoder::kSpeech;
+  if (!pending_playout_) {
+    *speech_type = AudioDecoder::kSpeech;
+  }
 
   // When packet_list is empty, we may be in kCodecInternalCng mode, and for
   // that we use current active decoder.
   AudioDecoder* decoder = decoder_database_->GetActiveDecoder();
 
-  if (!packet_list->empty()) {
+  if (!pending_playout_ && !packet_list->empty()) {
     const Packet& packet = packet_list->front();
     uint8_t payload_type = packet.payload_type;
     if (!decoder_database_->IsComfortNoise(payload_type)) {
@@ -1334,9 +1510,12 @@ int NetEqImpl::Decode(PacketList* packet_list,
     reset_decoder_ = false;
   }
 
-  *decoded_length = 0;
+  if (!pending_playout_) {
+    *decoded_length = 0;
+  }
   // Update codec-internal PLC state.
-  if ((*operation == Operation::kMerge) && decoder && decoder->HasDecodePlc()) {
+  if (!pending_playout_ && (*operation == Operation::kMerge) && decoder &&
+      decoder->HasDecodePlc()) {
     decoder->DecodePlc(1, &decoded_buffer_[*decoded_length]);
   }
 
@@ -1347,6 +1526,10 @@ int NetEqImpl::Decode(PacketList* packet_list,
   } else {
     return_value = DecodeLoop(packet_list, *operation, decoder, decoded_length,
                               speech_type);
+  }
+
+  if (return_value == kDecoderPending) {
+    return return_value;
   }
 
   if (*decoded_length < 0) {
@@ -1394,6 +1577,9 @@ int NetEqImpl::DecodeCng(AudioDecoder* decoder,
         nullptr, 0, fs_hz_,
         (decoded_buffer_length_ - *decoded_length) * sizeof(int16_t),
         &decoded_buffer_[*decoded_length], speech_type);
+    if (length < 0 && decoder->ErrorCode() == AudioDecoder::kPayloadPending) {
+      return kDecoderPending;
+    }
     if (length > 0) {
       *decoded_length += length;
     } else {
@@ -1417,7 +1603,7 @@ int NetEqImpl::DecodeLoop(PacketList* packet_list,
                           AudioDecoder* decoder,
                           int* decoded_length,
                           AudioDecoder::SpeechType* speech_type) {
-  RTC_DCHECK(last_decoded_packet_infos_.empty());
+  RTC_DCHECK(pending_playout_ || last_decoded_packet_infos_.empty());
 
   // Do decoding.
   while (!packet_list->empty() && !decoder_database_->IsComfortNoise(
@@ -1436,6 +1622,10 @@ int NetEqImpl::DecodeLoop(PacketList* packet_list,
     auto opt_result = packet_list->front().frame->Decode(
         std::span<int16_t>(&decoded_buffer_[*decoded_length],
                            decoded_buffer_length_ - *decoded_length));
+    if (!opt_result &&
+        decoder->ErrorCode() == AudioDecoder::kPayloadPending) {
+      return kDecoderPending;
+    }
     if (packet_list->front().packet_info) {
       last_decoded_packet_infos_.push_back(*packet_list->front().packet_info);
     }
