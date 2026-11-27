@@ -206,8 +206,9 @@ int NetEqImpl::InsertPacket(const RTPHeader& rtp_header,
     return kFail;
   }
   int status = kDecoderPending;
+  const bool decoder_unavailable = DecoderStarting(rtp_header.payloadType);
   if (!pending_playout_ && startup_packets_.empty() &&
-      !(first_packet_ && DecoderStarting(rtp_header.payloadType))) {
+      !(first_packet_ && decoder_unavailable)) {
     status = InsertPacketInternal(rtp_header, payload, packet_info);
   }
   if (status == kDecoderPending) {
@@ -219,8 +220,14 @@ int NetEqImpl::InsertPacket(const RTPHeader& rtp_header,
         startup_bytes_ + payload.size() > 1048576) {
       return kFail;
     }
-    startup_packets_.push_back(
-        {rtp_header, Buffer(payload.data(), payload.size()), packet_info});
+    RtpPacketInfo held_info = packet_info;
+    if (!held_info.receive_time().IsFinite()) {
+      held_info.set_receive_time(env_.clock().CurrentTime());
+    }
+    startup_packets_.push_back({rtp_header,
+                                Buffer(payload.data(), payload.size()),
+                                std::move(held_info), tick_timer_->ticks(),
+                                decoder_unavailable});
     startup_bytes_ += payload.size();
     return kOK;
   }
@@ -574,7 +581,8 @@ int NetEqImpl::InsertPacketInternal(const RTPHeader& rtp_header,
     }
 
     const bool should_update_stats =
-        !new_codec_ && !rebuilt_from_dred && !replaying_;
+        !new_codec_ && !rebuilt_from_dred && !replay_decoder_unavailable_;
+    info.arrival_ticks = replay_arrival_ticks_;
     auto relative_delay =
         controller_->PacketArrived(fs_hz_, should_update_stats, info);
     if (relative_delay) {
@@ -867,14 +875,17 @@ int NetEqImpl::GetAudioInternal(AudioFrame* audio_frame,
                                 std::optional<Operation> action_override) {
   if (!pending_playout_ && !startup_packets_.empty()) {
     const int64_t deadline = TimeMicros() + 1000;
-    replaying_ = true;
     do {
       const auto& packet = startup_packets_.front();
-      const int status =
-          DecoderStarting(packet.header.payloadType)
-              ? kDecoderPending
-              : InsertPacketInternal(packet.header, packet.payload,
-                                     packet.packet_info);
+      int status = kDecoderPending;
+      if (!DecoderStarting(packet.header.payloadType)) {
+        replay_arrival_ticks_ = packet.arrival_ticks;
+        replay_decoder_unavailable_ = packet.decoder_unavailable;
+        status = InsertPacketInternal(packet.header, packet.payload,
+                                      packet.packet_info);
+        replay_arrival_ticks_.reset();
+        replay_decoder_unavailable_ = false;
+      }
       if (status == kDecoderPending) {
         break;
       }
@@ -885,7 +896,6 @@ int NetEqImpl::GetAudioInternal(AudioFrame* audio_frame,
       startup_bytes_ -= packet.payload.size();
       startup_packets_.pop_front();
     } while (!startup_packets_.empty() && TimeMicros() < deadline);
-    replaying_ = false;
     if (first_packet_ && !startup_packets_.empty()) {
       auto* decoder = decoder_database_->GetDecoder(
           startup_packets_.front().header.payloadType);

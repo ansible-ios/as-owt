@@ -391,6 +391,8 @@ class NetEqImpl : public NetEq {
     RTPHeader header;
     Buffer payload;
     RtpPacketInfo packet_info;
+    uint64_t arrival_ticks;
+    bool decoder_unavailable;
   };
   struct PendingPlayout;
   int InsertPacketInternal(const RTPHeader& rtp_header,
@@ -401,7 +403,8 @@ class NetEqImpl : public NetEq {
   std::unique_ptr<PendingPlayout> pending_playout_;
   bool started_playout_ = false;
   bool held_frame_ = false;
-  bool replaying_ = false;
+  std::optional<uint64_t> replay_arrival_ticks_;
+  bool replay_decoder_unavailable_ = false;
   std::deque<StartupPacket> startup_packets_;
   size_t startup_bytes_ = 0;
 };
