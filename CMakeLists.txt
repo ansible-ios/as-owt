@@ -105,6 +105,8 @@ endif()
 set(common_options
     -w
     -fno-strict-aliasing
+    -fvisibility=hidden
+    -fvisibility-inlines-hidden
     "$<$<COMPILE_LANGUAGE:OBJC,OBJCXX>:-fobjc-arc>"
 )
 
@@ -143,6 +145,7 @@ else()
     list(APPEND tg_owt_sources ${webrtc_sse_sources} ${webrtc_avx2_sources} ${third_party_x64_sources})
     set_source_files_properties(${webrtc_avx2_sources} PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma")
     set_source_files_properties(${third_party_sse42_sources} PROPERTIES COMPILE_OPTIONS "-msse4.2")
+    set_source_files_properties(${third_party_loc}/abseil-cpp/absl/random/internal/randen_hwaes.cc PROPERTIES COMPILE_OPTIONS "-maes;-msse4.1")
 endif()
 
 add_library(tg_owt STATIC ${tg_owt_sources})

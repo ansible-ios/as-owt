@@ -1,11 +1,11 @@
 set(webrtc_cpp_sources
-    api/audio/create_audio_device_module.cc
     api/adaptation/resource.cc
     api/audio/audio_frame.cc
     api/audio/audio_processing.cc
     api/audio/audio_processing_statistics.cc
     api/audio/builtin_audio_processing_builder.cc
     api/audio/channel_layout.cc
+    api/audio/create_audio_device_module.cc
     api/audio/echo_canceller3_config.cc
     api/audio/echo_canceller3_factory.cc
     api/audio_codecs/L16/audio_decoder_L16.cc
@@ -1185,14 +1185,13 @@ set(webrtc_cpp_sources
 )
 
 set(webrtc_objc_sources
-    modules/desktop_capture/mac/sck_picker_handle.mm
-    modules/desktop_capture/mac/screen_capturer_sck.mm
-    sdk/objc/helpers/AudioTimeStamp+Nanoseconds.mm
     modules/desktop_capture/mac/desktop_configuration.mm
     modules/desktop_capture/mac/desktop_frame_cgimage.mm
     modules/desktop_capture/mac/desktop_frame_iosurface.mm
     modules/desktop_capture/mac/desktop_frame_provider.mm
+    modules/desktop_capture/mac/sck_picker_handle.mm
     modules/desktop_capture/mac/screen_capturer_mac.mm
+    modules/desktop_capture/mac/screen_capturer_sck.mm
     modules/desktop_capture/mouse_cursor_monitor_mac.mm
     modules/desktop_capture/screen_capturer_darwin.mm
     modules/desktop_capture/window_capturer_mac.mm
@@ -1263,7 +1262,6 @@ set(webrtc_objc_sources
     sdk/objc/base/RTCVideoEncoderQpThresholds.m
     sdk/objc/base/RTCVideoEncoderSettings.m
     sdk/objc/base/RTCVideoFrame.mm
-    sdk/objc/components/network/RTCNetworkMonitor.mm
     sdk/objc/components/renderer/metal/RTCMTLI420Renderer.mm
     sdk/objc/components/renderer/metal/RTCMTLNV12Renderer.mm
     sdk/objc/components/renderer/metal/RTCMTLRGBRenderer.mm
@@ -1277,6 +1275,7 @@ set(webrtc_objc_sources
     sdk/objc/components/video_codec/RTCVideoEncoderH264.mm
     sdk/objc/components/video_frame_buffer/RTCCVPixelBuffer.mm
     sdk/objc/helpers/AVCaptureSession+DevicePosition.mm
+    sdk/objc/helpers/AudioTimeStamp+Nanoseconds.mm
     sdk/objc/helpers/NSString+StdString.mm
     sdk/objc/helpers/RTCDispatcher.m
     sdk/objc/native/api/network_monitor_factory.mm
@@ -1292,7 +1291,6 @@ set(webrtc_objc_sources
     sdk/objc/native/src/objc_audio_device.mm
     sdk/objc/native/src/objc_audio_device_delegate.mm
     sdk/objc/native/src/objc_frame_buffer.mm
-    sdk/objc/native/src/objc_network_monitor.mm
     sdk/objc/native/src/objc_video_decoder_factory.mm
     sdk/objc/native/src/objc_video_encoder_factory.mm
     sdk/objc/native/src/objc_video_frame.mm
