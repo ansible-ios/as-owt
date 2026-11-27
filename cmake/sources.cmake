@@ -1,4 +1,5 @@
 set(webrtc_cpp_sources
+    api/audio/create_audio_device_module.cc
     api/adaptation/resource.cc
     api/audio/audio_frame.cc
     api/audio/audio_processing.cc
@@ -1184,6 +1185,9 @@ set(webrtc_cpp_sources
 )
 
 set(webrtc_objc_sources
+    modules/desktop_capture/mac/sck_picker_handle.mm
+    modules/desktop_capture/mac/screen_capturer_sck.mm
+    sdk/objc/helpers/AudioTimeStamp+Nanoseconds.mm
     modules/desktop_capture/mac/desktop_configuration.mm
     modules/desktop_capture/mac/desktop_frame_cgimage.mm
     modules/desktop_capture/mac/desktop_frame_iosurface.mm
