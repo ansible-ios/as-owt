@@ -1,11 +1,11 @@
-file(GLOB_RECURSE absl_sources RELATIVE ${third_party_loc}/abseil-cpp ${third_party_loc}/abseil-cpp/absl/*.cc)
+file(GLOB_RECURSE absl_sources RELATIVE ${deps_loc}/abseil-cpp ${deps_loc}/abseil-cpp/absl/*.cc)
 list(FILTER absl_sources EXCLUDE REGEX "^absl/(flags|log)/")
 list(FILTER absl_sources EXCLUDE REGEX "/testing/")
 list(FILTER absl_sources EXCLUDE REGEX "(_test|_test_common|_test_helpers|_testing|_benchmark|_benchmarks|_test_inst[0-9]*)\\.cc$")
 list(FILTER absl_sources EXCLUDE REGEX "(benchmark|test_util|mock|_fuzz|gentables|_win|win32|_emscripten)[^/]*\\.cc$")
 list(FILTER absl_sources EXCLUDE REGEX "/test_[^/]*\\.cc$")
 list(FILTER absl_sources EXCLUDE REGEX "/(print_hash_of|chi_square|distribution_test_util|stack_consumption|exception_safety_testing|pow10_helper|status_matchers)\\.cc$")
-list(TRANSFORM absl_sources PREPEND ${third_party_loc}/abseil-cpp/)
+list(TRANSFORM absl_sources PREPEND ${deps_loc}/abseil-cpp/)
 
 set(libyuv_sources
     compare.cc
@@ -47,14 +47,14 @@ set(libyuv_sources
     scale_uv.cc
     video_common.cc
 )
-list(TRANSFORM libyuv_sources PREPEND ${third_party_loc}/libyuv/source/)
+list(TRANSFORM libyuv_sources PREPEND ${deps_loc}/libyuv/third_party/libyuv/source/)
 
 set(crc32c_sources
-    ${third_party_loc}/crc32c/src/crc32c.cc
-    ${third_party_loc}/crc32c/src/crc32c_portable.cc
+    ${deps_loc}/crc32c/src/crc32c.cc
+    ${deps_loc}/crc32c/src/crc32c_portable.cc
 )
 set(third_party_sse42_sources
-    ${third_party_loc}/crc32c/src/crc32c_sse42.cc
+    ${deps_loc}/crc32c/src/crc32c_sse42.cc
 )
 
 set(libsrtp_sources
@@ -76,7 +76,7 @@ set(libsrtp_sources
     crypto/replay/rdbx.c
     srtp/srtp.c
 )
-list(TRANSFORM libsrtp_sources PREPEND ${third_party_loc}/libsrtp/)
+list(TRANSFORM libsrtp_sources PREPEND ${deps_loc}/libsrtp/third_party/libsrtp/)
 
 set(sframe_sources
     crypto.cpp

@@ -40,6 +40,7 @@ set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
 
 get_filename_component(webrtc_loc "src" REALPATH)
 set(third_party_loc ${webrtc_loc}/third_party)
+get_filename_component(deps_loc "deps" REALPATH)
 set(shim_loc ${CMAKE_CURRENT_BINARY_DIR}/shim)
 set(generated_loc ${CMAKE_CURRENT_BINARY_DIR}/generated)
 
@@ -111,16 +112,18 @@ set(common_options
 )
 
 set(common_includes
+    ${deps_loc}/libyuv
+    ${deps_loc}/libsrtp
     ${webrtc_loc}
     ${webrtc_loc}/sdk/objc
     ${webrtc_loc}/sdk/objc/base
     ${generated_loc}
     ${shim_loc}
-    ${third_party_loc}/abseil-cpp
-    ${third_party_loc}/libyuv/include
-    ${third_party_loc}/crc32c/src/include
-    ${third_party_loc}/libsrtp/include
-    ${third_party_loc}/libsrtp/crypto/include
+    ${deps_loc}/abseil-cpp
+    ${deps_loc}/libyuv/third_party/libyuv/include
+    ${deps_loc}/crc32c/src/include
+    ${deps_loc}/libsrtp/third_party/libsrtp/include
+    ${deps_loc}/libsrtp/third_party/libsrtp/crypto/include
     ${third_party_loc}/sframe
     ${third_party_loc}/sframe/src/include
     ${TG_OWT_OPENSSL_INCLUDE_PATH}
@@ -145,7 +148,7 @@ else()
     list(APPEND tg_owt_sources ${webrtc_sse_sources} ${webrtc_avx2_sources} ${third_party_x64_sources})
     set_source_files_properties(${webrtc_avx2_sources} PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma")
     set_source_files_properties(${third_party_sse42_sources} PROPERTIES COMPILE_OPTIONS "-msse4.2")
-    set_source_files_properties(${third_party_loc}/abseil-cpp/absl/random/internal/randen_hwaes.cc PROPERTIES COMPILE_OPTIONS "-maes;-msse4.1")
+    set_source_files_properties(${deps_loc}/abseil-cpp/absl/random/internal/randen_hwaes.cc PROPERTIES COMPILE_OPTIONS "-maes;-msse4.1")
 endif()
 
 add_library(tg_owt STATIC ${tg_owt_sources})
@@ -154,7 +157,7 @@ target_compile_options(tg_owt PRIVATE ${common_options})
 target_include_directories(tg_owt PRIVATE ${common_includes})
 set_source_files_properties(${libsrtp_sources} PROPERTIES
     COMPILE_DEFINITIONS "HAVE_CONFIG_H=;GCM;LIBSRTP_HAVE_CRYPTEX;PACKAGE_STRING=\"\""
-    INCLUDE_DIRECTORIES "${third_party_loc}/libsrtp_config;${third_party_loc}/libsrtp"
+    INCLUDE_DIRECTORIES "${third_party_loc}/libsrtp_config;${deps_loc}/libsrtp/third_party/libsrtp"
 )
 set_source_files_properties(${sframe_sources} PROPERTIES
     COMPILE_DEFINITIONS "OPENSSL_1_1"
