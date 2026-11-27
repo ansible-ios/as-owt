@@ -400,6 +400,8 @@ class NetEqImpl : public NetEq {
   void DiscardStartupPackets(int payload_type);
   std::unique_ptr<PendingPlayout> pending_playout_;
   bool started_playout_ = false;
+  bool held_frame_ = false;
+  bool replaying_ = false;
   std::deque<StartupPacket> startup_packets_;
   size_t startup_bytes_ = 0;
 };

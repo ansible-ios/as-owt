@@ -211,6 +211,10 @@ int NetEqImpl::InsertPacket(const RTPHeader& rtp_header,
     status = InsertPacketInternal(rtp_header, payload, packet_info);
   }
   if (status == kDecoderPending) {
+    if (started_playout_ && startup_packets_.size() >= 50) {
+      startup_bytes_ -= startup_packets_.front().payload.size();
+      startup_packets_.pop_front();
+    }
     if (payload.size() > 65536 || startup_packets_.size() >= 200 ||
         startup_bytes_ + payload.size() > 1048576) {
       return kFail;
@@ -340,7 +344,9 @@ int NetEqImpl::InsertPacketInternal(const RTPHeader& rtp_header,
           decoder->PacketDuration(packet.payload.data(), packet.payload.size());
       const uint32_t packet_duration =
           duration > 0 ? static_cast<uint32_t>(duration) : 0;
-      const Timestamp now = env_.clock().CurrentTime();
+      const Timestamp now = packet_info.receive_time().IsFinite()
+                                ? packet_info.receive_time()
+                                : env_.clock().CurrentTime();
       uint32_t missing_samples = 0;
       const bool same_stream =
           newest && newest->payload_type == payload_type;
@@ -567,7 +573,8 @@ int NetEqImpl::InsertPacketInternal(const RTPHeader& rtp_header,
       return kFail;
     }
 
-    const bool should_update_stats = !new_codec_ && !rebuilt_from_dred;
+    const bool should_update_stats =
+        !new_codec_ && !rebuilt_from_dred && !replaying_;
     auto relative_delay =
         controller_->PacketArrived(fs_hz_, should_update_stats, info);
     if (relative_delay) {
@@ -622,10 +629,13 @@ int NetEqImpl::GetAudio(AudioFrame* audio_frame,
                         int* current_sample_rate_hz,
                         std::optional<Operation> action_override) {
   TRACE_EVENT0("webrtc", "NetEqImpl::GetAudio");
+  held_frame_ = false;
   if (GetAudioInternal(audio_frame, action_override) != kNoError) {
     return kFail;
   }
-  stats_->IncreaseCounter(output_size_samples_, fs_hz_);
+  if (!held_frame_) {
+    stats_->IncreaseCounter(output_size_samples_, fs_hz_);
+  }
   RTC_DCHECK_EQ(audio_frame->sample_rate_hz_,
                 dchecked_cast<int>(audio_frame->samples_per_channel_ * 100));
   if (muted != nullptr) {
@@ -857,6 +867,7 @@ int NetEqImpl::GetAudioInternal(AudioFrame* audio_frame,
                                 std::optional<Operation> action_override) {
   if (!pending_playout_ && !startup_packets_.empty()) {
     const int64_t deadline = TimeMicros() + 1000;
+    replaying_ = true;
     do {
       const auto& packet = startup_packets_.front();
       const int status =
@@ -867,12 +878,14 @@ int NetEqImpl::GetAudioInternal(AudioFrame* audio_frame,
       if (status == kDecoderPending) {
         break;
       }
+      if (status != kOK) {
+        RTC_LOG(LS_WARNING) << "NetEq: dropping a held packet that failed to insert (payload type "
+                            << static_cast<int>(packet.header.payloadType) << ")";
+      }
       startup_bytes_ -= packet.payload.size();
       startup_packets_.pop_front();
-      if (status != kOK) {
-        return kOtherError;
-      }
     } while (!startup_packets_.empty() && TimeMicros() < deadline);
+    replaying_ = false;
     if (first_packet_ && !startup_packets_.empty()) {
       auto* decoder = decoder_database_->GetDecoder(
           startup_packets_.front().header.payloadType);
@@ -881,6 +894,7 @@ int NetEqImpl::GetAudioInternal(AudioFrame* audio_frame,
       audio_frame->samples_per_channel_ = audio_frame->sample_rate_hz_ / 100;
       audio_frame->num_channels_ =
           decoder ? decoder->Channels() : sync_buffer_->Channels();
+      held_frame_ = true;
       return 0;
     }
   }
@@ -966,6 +980,7 @@ int NetEqImpl::GetAudioInternal(AudioFrame* audio_frame,
     audio_frame->sample_rate_hz_ = fs_hz_;
     audio_frame->samples_per_channel_ = output_size_samples_;
     audio_frame->num_channels_ = sync_buffer_->Channels();
+    held_frame_ = true;
     return 0;
   }
   pending_playout_.reset();
