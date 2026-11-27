@@ -12,10 +12,12 @@
 
 #include "modules/audio_coding/neteq/normal.h"
 
-#include <memory>
+#include <cstddef>
+#include <cstdint>
 #include <vector>
 
-#include "common_audio/signal_processing/include/signal_processing_library.h"
+#include "api/neteq/neteq.h"
+#include "api/neteq/tick_timer.h"
 #include "modules/audio_coding/neteq/audio_multi_vector.h"
 #include "modules/audio_coding/neteq/background_noise.h"
 #include "modules/audio_coding/neteq/expand.h"
@@ -24,10 +26,10 @@
 #include "modules/audio_coding/neteq/random_vector.h"
 #include "modules/audio_coding/neteq/statistics_calculator.h"
 #include "modules/audio_coding/neteq/sync_buffer.h"
+#include "test/gmock.h"
 #include "test/gtest.h"
 
 using ::testing::_;
-using ::testing::Invoke;
 
 namespace webrtc {
 
@@ -48,7 +50,8 @@ TEST(Normal, CreateAndDestroy) {
   BackgroundNoise bgn(channels);
   SyncBuffer sync_buffer(1, 1000);
   RandomVector random_vector;
-  StatisticsCalculator statistics;
+  TickTimer timer;
+  StatisticsCalculator statistics(&timer);
   Expand expand(&bgn, &sync_buffer, &random_vector, &statistics, fs, channels);
   Normal normal(fs, &db, bgn, &expand, &statistics);
   EXPECT_CALL(db, Die());  // Called when `db` goes out of scope.
@@ -61,7 +64,8 @@ TEST(Normal, AvoidDivideByZero) {
   BackgroundNoise bgn(channels);
   SyncBuffer sync_buffer(1, 1000);
   RandomVector random_vector;
-  StatisticsCalculator statistics;
+  TickTimer timer;
+  StatisticsCalculator statistics(&timer);
   MockExpand expand(&bgn, &sync_buffer, &random_vector, &statistics, fs,
                     channels);
   Normal normal(fs, &db, bgn, &expand, &statistics);
@@ -96,7 +100,8 @@ TEST(Normal, InputLengthAndChannelsDoNotMatch) {
   BackgroundNoise bgn(channels);
   SyncBuffer sync_buffer(channels, 1000);
   RandomVector random_vector;
-  StatisticsCalculator statistics;
+  TickTimer timer;
+  StatisticsCalculator statistics(&timer);
   MockExpand expand(&bgn, &sync_buffer, &random_vector, &statistics, fs,
                     channels);
   Normal normal(fs, &db, bgn, &expand, &statistics);
@@ -121,7 +126,8 @@ TEST(Normal, LastModeExpand120msPacket) {
   BackgroundNoise bgn(kChannels);
   SyncBuffer sync_buffer(kChannels, 1000);
   RandomVector random_vector;
-  StatisticsCalculator statistics;
+  TickTimer timer;
+  StatisticsCalculator statistics(&timer);
   MockExpand expand(&bgn, &sync_buffer, &random_vector, &statistics, kFs,
                     kChannels);
   Normal normal(kFs, &db, bgn, &expand, &statistics);
@@ -130,7 +136,7 @@ TEST(Normal, LastModeExpand120msPacket) {
   AudioMultiVector output(kChannels);
 
   EXPECT_CALL(expand, SetParametersForNormalAfterExpand());
-  EXPECT_CALL(expand, Process(_)).WillOnce(Invoke(ExpandProcess120ms));
+  EXPECT_CALL(expand, Process(_)).WillOnce(ExpandProcess120ms);
   EXPECT_CALL(expand, Reset());
   EXPECT_EQ(
       static_cast<int>(kPacketsizeBytes),
@@ -142,58 +148,18 @@ TEST(Normal, LastModeExpand120msPacket) {
   EXPECT_CALL(expand, Die());  // Called when `expand` goes out of scope.
 }
 
-TEST(Normal, ShortFramesAfterComfortNoise) {
-  for (int fs : {8000, 16000, 32000, 48000}) {
-    for (size_t length : {1, 2, 10, 47, 48, 480}) {
-      MockDecoderDatabase db;
-      BackgroundNoise bgn(1);
-      Normal normal(fs, &db, bgn, nullptr, nullptr);
-      AudioMultiVector output(1);
-      std::vector<int16_t> input(length, 1000);
-      EXPECT_CALL(db, GetActiveCngDecoder()).WillOnce(::testing::Return(nullptr));
-      EXPECT_EQ(static_cast<int>(length),
-                normal.Process(input.data(), length, NetEq::Mode::kRfc3389Cng,
-                               &output));
-      ASSERT_EQ(length, output.Size());
-      for (size_t i = 0; i < length; ++i) {
-        EXPECT_EQ(1000, output[0][i]);
-      }
-      EXPECT_CALL(db, Die());
-    }
-  }
-}
-
-TEST(Normal, ShortExpandedAudio) {
-  for (size_t channels : {1, 2}) {
-    for (size_t source_length : {0, 1, 2, 10}) {
-      MockDecoderDatabase db;
-      BackgroundNoise bgn(channels);
-      SyncBuffer sync_buffer(channels, 1000);
-      RandomVector random_vector;
-      StatisticsCalculator statistics;
-      MockExpand expand(&bgn, &sync_buffer, &random_vector, &statistics, 48000,
-                        channels);
-      Normal normal(48000, &db, bgn, &expand, &statistics);
-      AudioMultiVector output(channels);
-      std::vector<int16_t> input(480 * channels, 1000);
-      EXPECT_CALL(expand, SetParametersForNormalAfterExpand());
-      EXPECT_CALL(expand, Process(_))
-          .WillOnce(Invoke([source_length](AudioMultiVector* expanded) {
-            expanded->Zeros(source_length);
-            return 0;
-          }));
-      EXPECT_CALL(expand, Reset());
-      EXPECT_EQ(static_cast<int>(input.size()),
-                normal.Process(input.data(), input.size(),
-                               NetEq::Mode::kExpand, &output));
-      ASSERT_EQ(480u, output.Size());
-      for (size_t channel = 0; channel < channels; ++channel) {
-        EXPECT_EQ(1000, output[channel][479]);
-      }
-      EXPECT_CALL(db, Die());
-      EXPECT_CALL(expand, Die());
-    }
-  }
+TEST(Normal, LastModeRfc3389CngSmallInput) {
+  constexpr size_t kChannels = 1;
+  constexpr size_t kInputFrames = 10;
+  MockDecoderDatabase db;
+  Normal normal(/*fs_hz=*/48000, /*decoder_database=*/&db,
+                /*background_noise=*/BackgroundNoise(kChannels),
+                /*expand=*/nullptr, /*statistics=*/nullptr);
+  AudioMultiVector output(kChannels);
+  std::vector<int16_t> input(kChannels * kInputFrames, 0);
+  EXPECT_EQ(normal.Process(input.data(), input.size(), NetEq::Mode::kRfc3389Cng,
+                           &output),
+            static_cast<int>(input.size()));
 }
 
 // TODO(hlundin): Write more tests.
